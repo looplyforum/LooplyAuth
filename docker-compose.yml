@@ -1,0 +1,56 @@
+services:
+  mongodb:
+    image: mongo:7.0
+    container_name: looply_auth_mongo_dev
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_auth_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: looply_auth_redis_dev
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_auth_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  auth-service:
+    profiles:
+      - app
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: looply_auth_service_dev
+    ports:
+      - "3005:3005"
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: development
+      PORT: "3005"
+      MONGODB_URI: mongodb://mongodb:27017/looply_auth
+      REDIS_URL: redis://redis:6379
+      COGNITO_ENDPOINT_URL: http://host.docker.internal:4566
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  mongo_auth_data:
+  redis_auth_data:
