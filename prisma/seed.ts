@@ -1,16 +1,11 @@
 import "dotenv/config";
-import mongoose from "mongoose";
-import { connectToDatabase } from "../src/infra/db/mongo-client";
-import { IdentityModel } from "../src/data/models/identity.model";
-import {
-  ApplicationModel,
-  type DefaultAccessPolicy,
-  type RoleDefinition,
-} from "../src/data/models/application.model";
-import { UserAppAccessModel } from "../src/data/models/user-app-access.model";
-import { SessionModel } from "../src/data/models/session.model";
-import { AuthAuditLogModel } from "../src/data/models/auth-audit-log.model";
+import type { Prisma } from "@prisma/client";
+import type { DefaultAccessPolicy, RoleDefinition } from "../src/data/types";
 import { hashServiceSecret } from "../src/infra/crypto/token-cipher";
+import {
+  disconnectDatabase,
+  getPrismaClient,
+} from "../src/infra/db/postgres-client";
 
 interface SeedApplicationConfig {
   slug: string;
@@ -32,17 +27,7 @@ function parseOrigins(envVar: string | undefined, fallback: string[]): string[] 
 }
 
 async function run(): Promise<void> {
-  await connectToDatabase();
-
-  console.log("[sync-indexes] Syncing MongoDB / DocumentDB indexes...");
-  await Promise.all([
-    IdentityModel.syncIndexes(),
-    ApplicationModel.syncIndexes(),
-    UserAppAccessModel.syncIndexes(),
-    SessionModel.syncIndexes(),
-    AuthAuditLogModel.syncIndexes(),
-  ]);
-  console.log("[sync-indexes] All collection indexes synced.");
+  const prisma = getPrismaClient();
 
   const seedApps: SeedApplicationConfig[] = [
     {
@@ -107,43 +92,45 @@ async function run(): Promise<void> {
       roleDefinitions: [
         { key: "SUPERUSER", permissions: ["*"] },
         { key: "ADMIN", permissions: ["*"] },
-        {
-          key: "EMPLOYEE",
-          permissions: [],
-        },
+        { key: "EMPLOYEE", permissions: [] },
       ],
     },
   ];
 
   for (const app of seedApps) {
     const secretHash = hashServiceSecret(app.serviceSecret);
-    await ApplicationModel.findOneAndUpdate(
-      { slug: app.slug },
-      {
-        $setOnInsert: {
-          slug: app.slug,
-          serviceClientId: app.serviceClientId,
-        },
-        $set: {
-          name: app.name,
-          isActive: true,
-          defaultAccessPolicy: app.defaultAccessPolicy,
-          defaultRoles: app.defaultRoles,
-          allowedRedirectOrigins: app.allowedRedirectOrigins,
-          serviceSecretHash: secretHash,
-          roleDefinitions: app.roleDefinitions,
-        },
+    await prisma.application.upsert({
+      where: { slug: app.slug },
+      create: {
+        slug: app.slug,
+        name: app.name,
+        isActive: true,
+        defaultAccessPolicy: app.defaultAccessPolicy,
+        defaultRoles: app.defaultRoles,
+        allowedRedirectOrigins: app.allowedRedirectOrigins,
+        serviceClientId: app.serviceClientId,
+        serviceSecretHash: secretHash,
+        roleDefinitions: app.roleDefinitions as unknown as Prisma.InputJsonValue,
       },
-      { upsert: true, new: true },
-    ).exec();
-    console.log(`[sync-indexes] Upserted application '${app.slug}'`);
+      update: {
+        name: app.name,
+        isActive: true,
+        defaultAccessPolicy: app.defaultAccessPolicy,
+        defaultRoles: app.defaultRoles,
+        allowedRedirectOrigins: app.allowedRedirectOrigins,
+        serviceSecretHash: secretHash,
+        roleDefinitions: app.roleDefinitions as unknown as Prisma.InputJsonValue,
+      },
+    });
+    console.log(`[seed] Upserted application '${app.slug}'`);
   }
 
-  await mongoose.disconnect();
-  console.log("[sync-indexes] Complete.");
+  await disconnectDatabase();
+  console.log("[seed] Complete.");
 }
 
-run().catch((err) => {
-  console.error("[sync-indexes] Failed:", err);
+run().catch(async (err) => {
+  console.error("[seed] Failed:", err);
+  await disconnectDatabase();
   process.exit(1);
 });

@@ -6,8 +6,10 @@ export interface AppConfig {
   authAudience: string;
   cookieDomain: string | undefined;
   cookieSecure: boolean;
-  mongodbUri: string;
-  docdbTlsCaFile: string | undefined;
+  databaseUrl: string;
+  databasePoolSize: number;
+  databaseSsl: boolean;
+  rdsTlsCaFile: string | undefined;
   redisUrl: string;
   awsRegion: string;
   cognitoEndpointUrl: string | undefined;
@@ -63,6 +65,13 @@ export function getEnvConfig(): AppConfig {
       ? cognitoEndpointRaw.replace(/\/$/, "")
       : undefined;
 
+  const databaseUrl =
+    process.env.DATABASE_URL ||
+    "postgresql://postgres:postgres@localhost:5432/looply_auth";
+  const rdsTlsCaFile = process.env.RDS_TLS_CA_FILE?.trim() || undefined;
+  const databaseSsl =
+    process.env.DATABASE_SSL === "true" || Boolean(rdsTlsCaFile);
+
   return {
     nodeEnv,
     isProduction,
@@ -71,9 +80,10 @@ export function getEnvConfig(): AppConfig {
     authAudience: process.env.AUTH_AUDIENCE || "looply-ecosystem",
     cookieDomain: cookieDomainRaw || undefined,
     cookieSecure,
-    mongodbUri:
-      process.env.MONGODB_URI || "mongodb://localhost:27017/looply_auth",
-    docdbTlsCaFile: process.env.DOCDB_TLS_CA_FILE?.trim() || undefined,
+    databaseUrl,
+    databasePoolSize: parseIntEnv("DATABASE_POOL_SIZE", 20),
+    databaseSsl,
+    rdsTlsCaFile,
     redisUrl: process.env.REDIS_URL || "redis://localhost:6379",
     awsRegion: process.env.AWS_REGION || "us-east-1",
     cognitoEndpointUrl,

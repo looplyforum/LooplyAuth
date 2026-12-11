@@ -1,11 +1,6 @@
-import { Types } from "mongoose";
-import { connectToDatabase } from "@/infra/db/mongo-client";
-import {
-  IdentityModel,
-  type IdentityDocument,
-  type IdentityStatus,
-  type LegacyRefs,
-} from "@/data/models/identity.model";
+import type { Identity, Prisma } from "@prisma/client";
+import type { IdentityStatus, LegacyRefs } from "@/data/types";
+import { prisma } from "@/infra/db/postgres-client";
 
 export interface IdentityRecord {
   id: string;
@@ -50,27 +45,27 @@ export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
-function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function isRecordNotFoundError(err: unknown): boolean {
+  return (err as { code?: string })?.code === "P2025";
 }
 
-function toRecord(doc: IdentityDocument): IdentityRecord {
+function toRecord(row: Identity): IdentityRecord {
   return {
-    id: doc._id.toString(),
-    cognitoSub: doc.cognitoSub,
-    email: doc.email,
-    emailNormalized: doc.emailNormalized,
-    displayName: doc.displayName,
-    phone: doc.phone,
-    avatarUrl: doc.avatarUrl,
-    status: doc.status,
-    tokenVersion: doc.tokenVersion,
-    legacyRefs: doc.legacyRefs,
-    passwordMigrationPending: Boolean(doc.passwordMigrationPending),
-    legacyPasswordHash: doc.legacyPasswordHash,
-    lastLoginAt: doc.lastLoginAt,
-    createdAt: doc.createdAt,
-    updatedAt: doc.updatedAt,
+    id: row.id,
+    cognitoSub: row.cognitoSub ?? undefined,
+    email: row.email,
+    emailNormalized: row.emailNormalized,
+    displayName: row.displayName,
+    phone: row.phone ?? undefined,
+    avatarUrl: row.avatarUrl ?? undefined,
+    status: row.status as IdentityStatus,
+    tokenVersion: row.tokenVersion,
+    legacyRefs: (row.legacyRefs as LegacyRefs | null) ?? undefined,
+    passwordMigrationPending: row.passwordMigrationPending,
+    legacyPasswordHash: row.legacyPasswordHash ?? undefined,
+    lastLoginAt: row.lastLoginAt ?? undefined,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
   };
 }
 
@@ -99,123 +94,120 @@ export interface IdentityRepository {
 
 export const identityRepository: IdentityRepository = {
   async findById(id: string): Promise<IdentityRecord | null> {
-    if (!Types.ObjectId.isValid(id)) return null;
-    await connectToDatabase();
-    const doc = await IdentityModel.findById(id).lean<IdentityDocument>().exec();
-    return doc ? toRecord(doc) : null;
+    const row = await prisma.identity.findUnique({ where: { id } });
+    return row ? toRecord(row) : null;
   },
 
   async findByEmail(email: string): Promise<IdentityRecord | null> {
-    await connectToDatabase();
     const emailNormalized = normalizeEmail(email);
-    const doc = await IdentityModel.findOne({ emailNormalized })
-      .lean<IdentityDocument>()
-      .exec();
-    return doc ? toRecord(doc) : null;
+    const row = await prisma.identity.findUnique({ where: { emailNormalized } });
+    return row ? toRecord(row) : null;
   },
 
   async findByCognitoSub(cognitoSub: string): Promise<IdentityRecord | null> {
-    await connectToDatabase();
-    const doc = await IdentityModel.findOne({ cognitoSub })
-      .lean<IdentityDocument>()
-      .exec();
-    return doc ? toRecord(doc) : null;
+    const row = await prisma.identity.findUnique({ where: { cognitoSub } });
+    return row ? toRecord(row) : null;
   },
 
   async create(input: CreateIdentityInput): Promise<IdentityRecord> {
-    await connectToDatabase();
     const emailNormalized = normalizeEmail(input.email);
-    const created = await IdentityModel.create({
-      ...input,
-      email: input.email.trim(),
-      emailNormalized,
-      tokenVersion: input.tokenVersion ?? 1,
-      passwordMigrationPending: Boolean(input.passwordMigrationPending),
+    const row = await prisma.identity.create({
+      data: {
+        cognitoSub: input.cognitoSub,
+        email: input.email.trim(),
+        emailNormalized,
+        displayName: input.displayName,
+        phone: input.phone,
+        avatarUrl: input.avatarUrl,
+        status: input.status,
+        tokenVersion: input.tokenVersion ?? 1,
+        legacyRefs: input.legacyRefs as Prisma.InputJsonValue | undefined,
+        passwordMigrationPending: Boolean(input.passwordMigrationPending),
+        legacyPasswordHash: input.legacyPasswordHash,
+      },
     });
-    return toRecord(created.toObject());
+    return toRecord(row);
   },
 
   async updateById(id, patch): Promise<IdentityRecord | null> {
-    if (!Types.ObjectId.isValid(id)) return null;
-    await connectToDatabase();
+    const data: Prisma.IdentityUpdateInput = {};
 
-    const setFields: Record<string, unknown> = {};
-    const unsetFields: Record<string, 1> = {};
-
-    for (const [key, value] of Object.entries(patch)) {
-      if (value === null) {
-        unsetFields[key] = 1;
-      } else if (value !== undefined) {
-        setFields[key] = value;
-      }
+    if (patch.cognitoSub !== undefined) data.cognitoSub = patch.cognitoSub;
+    if (patch.displayName !== undefined) data.displayName = patch.displayName;
+    if (patch.phone !== undefined) data.phone = patch.phone;
+    if (patch.avatarUrl !== undefined) data.avatarUrl = patch.avatarUrl;
+    if (patch.status !== undefined) data.status = patch.status;
+    if (patch.legacyRefs !== undefined) {
+      data.legacyRefs = patch.legacyRefs as Prisma.InputJsonValue;
     }
+    if (patch.passwordMigrationPending !== undefined) {
+      data.passwordMigrationPending = patch.passwordMigrationPending;
+    }
+    if (patch.legacyPasswordHash !== undefined) {
+      data.legacyPasswordHash = patch.legacyPasswordHash;
+    }
+    if (patch.lastLoginAt !== undefined) data.lastLoginAt = patch.lastLoginAt;
 
-    const updateDoc: Record<string, unknown> = {};
-    if (Object.keys(setFields).length > 0) updateDoc.$set = setFields;
-    if (Object.keys(unsetFields).length > 0) updateDoc.$unset = unsetFields;
-    if (Object.keys(updateDoc).length === 0) {
+    if (Object.keys(data).length === 0) {
       return this.findById(id);
     }
 
-    const doc = await IdentityModel.findByIdAndUpdate(id, updateDoc, {
-      new: true,
-    })
-      .lean<IdentityDocument>()
-      .exec();
-    return doc ? toRecord(doc) : null;
+    try {
+      const row = await prisma.identity.update({ where: { id }, data });
+      return toRecord(row);
+    } catch (err) {
+      if (isRecordNotFoundError(err)) return null;
+      throw err;
+    }
   },
 
   async incrementTokenVersion(id: string): Promise<IdentityRecord | null> {
-    if (!Types.ObjectId.isValid(id)) return null;
-    await connectToDatabase();
-    const doc = await IdentityModel.findByIdAndUpdate(
-      id,
-      { $inc: { tokenVersion: 1 } },
-      { new: true },
-    )
-      .lean<IdentityDocument>()
-      .exec();
-    return doc ? toRecord(doc) : null;
+    try {
+      const row = await prisma.identity.update({
+        where: { id },
+        data: { tokenVersion: { increment: 1 } },
+      });
+      return toRecord(row);
+    } catch (err) {
+      if (isRecordNotFoundError(err)) return null;
+      throw err;
+    }
   },
 
   async list(
     query: ListIdentitiesQuery,
   ): Promise<{ items: IdentityRecord[]; total: number }> {
-    await connectToDatabase();
-    const filter: Record<string, unknown> = {};
+    const where: Prisma.IdentityWhereInput = {};
 
     if (query.status) {
-      filter.status = query.status;
+      where.status = query.status;
     }
 
     if (query.identityIds) {
-      const validIds = query.identityIds
-        .filter((id) => Types.ObjectId.isValid(id))
-        .map((id) => new Types.ObjectId(id));
-      filter._id = { $in: validIds };
+      where.id = { in: query.identityIds };
     }
 
     if (query.q && query.q.trim().length > 0) {
-      const escaped = escapeRegex(query.q.trim());
-      filter.$or = [
-        { emailNormalized: { $regex: escaped.toLowerCase() } },
-        { displayName: { $regex: escaped, $options: "i" } },
+      const term = query.q.trim();
+      where.OR = [
+        { emailNormalized: { contains: term.toLowerCase() } },
+        { displayName: { contains: term, mode: "insensitive" } },
       ];
     }
 
     const skip = Math.max(0, (query.page - 1) * query.limit);
-    const [docs, total] = await Promise.all([
-      IdentityModel.find(filter)
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(query.limit)
-        .lean<IdentityDocument[]>()
-        .exec(),
-      IdentityModel.countDocuments(filter).exec(),
+    const [rows, total] = await Promise.all([
+      prisma.identity.findMany({
+        where,
+        orderBy: { createdAt: "desc" },
+        skip,
+        take: query.limit,
+      }),
+      prisma.identity.count({ where }),
     ]);
 
     return {
-      items: docs.map(toRecord),
+      items: rows.map(toRecord),
       total,
     };
   },

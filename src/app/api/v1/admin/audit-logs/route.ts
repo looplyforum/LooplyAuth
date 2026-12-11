@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { adminService } from "@/core/services/admin.service";
-import type { AuthAuditAction } from "@/data/models/auth-audit-log.model";
+import type { AuthAuditAction } from "@/data/types";
 import { authenticateAdminRequest } from "@/lib/http/admin-auth";
 import { handleApi } from "@/lib/http/api-handler";
 

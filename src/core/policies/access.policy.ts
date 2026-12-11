@@ -1,6 +1,5 @@
 import { ForbiddenError } from "@/core/errors/domain-errors";
-import type { IdentityStatus } from "@/data/models/identity.model";
-import type { RoleDefinition } from "@/data/models/application.model";
+import type { IdentityStatus, RoleDefinition } from "@/data/types";
 import type { CachedAppAuthzEntry } from "@/infra/cache/redis-client";
 
 export function resolveEffectivePermissions(

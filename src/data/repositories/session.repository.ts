@@ -1,9 +1,5 @@
-import { Types } from "mongoose";
-import { connectToDatabase } from "@/infra/db/mongo-client";
-import {
-  SessionModel,
-  type SessionDocument,
-} from "@/data/models/session.model";
+import type { Session } from "@prisma/client";
+import { prisma } from "@/infra/db/postgres-client";
 
 export interface SessionRecord {
   id: string;
@@ -32,20 +28,20 @@ export interface CreateSessionInput {
   expiresAt: Date;
 }
 
-function toRecord(doc: SessionDocument): SessionRecord {
+function toRecord(row: Session): SessionRecord {
   return {
-    id: doc._id.toString(),
-    sid: doc.sid,
-    identityId: doc.identityId.toString(),
-    cognitoAccessToken: doc.cognitoAccessToken,
-    cognitoIdToken: doc.cognitoIdToken,
-    cognitoRefreshTokenEnc: doc.cognitoRefreshTokenEnc,
-    cognitoExpiresAt: doc.cognitoExpiresAt,
-    userAgent: doc.userAgent,
-    ip: doc.ip,
-    revokedAt: doc.revokedAt,
-    expiresAt: doc.expiresAt,
-    createdAt: doc.createdAt,
+    id: row.id,
+    sid: row.sid,
+    identityId: row.identityId,
+    cognitoAccessToken: row.cognitoAccessToken,
+    cognitoIdToken: row.cognitoIdToken,
+    cognitoRefreshTokenEnc: row.cognitoRefreshTokenEnc,
+    cognitoExpiresAt: row.cognitoExpiresAt,
+    userAgent: row.userAgent ?? undefined,
+    ip: row.ip ?? undefined,
+    revokedAt: row.revokedAt ?? undefined,
+    expiresAt: row.expiresAt,
+    createdAt: row.createdAt,
   };
 }
 
@@ -68,85 +64,86 @@ export interface SessionRepository {
 
 export const sessionRepository: SessionRepository = {
   async create(input: CreateSessionInput): Promise<SessionRecord> {
-    await connectToDatabase();
-    const doc = await SessionModel.create({
-      ...input,
-      identityId: new Types.ObjectId(input.identityId),
+    const row = await prisma.session.create({
+      data: {
+        sid: input.sid,
+        identityId: input.identityId,
+        cognitoAccessToken: input.cognitoAccessToken,
+        cognitoIdToken: input.cognitoIdToken,
+        cognitoRefreshTokenEnc: input.cognitoRefreshTokenEnc,
+        cognitoExpiresAt: input.cognitoExpiresAt,
+        userAgent: input.userAgent,
+        ip: input.ip,
+        expiresAt: input.expiresAt,
+      },
     });
-    return toRecord(doc.toObject());
+    return toRecord(row);
   },
 
   async findActiveBySid(sid: string): Promise<SessionRecord | null> {
-    await connectToDatabase();
-    const now = new Date();
-    const doc = await SessionModel.findOne({
-      sid,
-      revokedAt: { $exists: false },
-      expiresAt: { $gt: now },
-    })
-      .lean<SessionDocument>()
-      .exec();
-    return doc ? toRecord(doc) : null;
+    const row = await prisma.session.findFirst({
+      where: {
+        sid,
+        revokedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+    });
+    return row ? toRecord(row) : null;
   },
 
   async findActiveByIdentityId(identityId: string): Promise<SessionRecord[]> {
-    if (!Types.ObjectId.isValid(identityId)) return [];
-    await connectToDatabase();
-    const now = new Date();
-    const docs = await SessionModel.find({
-      identityId: new Types.ObjectId(identityId),
-      revokedAt: { $exists: false },
-      expiresAt: { $gt: now },
-    })
-      .sort({ createdAt: -1 })
-      .lean<SessionDocument[]>()
-      .exec();
-    return docs.map(toRecord);
+    const rows = await prisma.session.findMany({
+      where: {
+        identityId,
+        revokedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      orderBy: { createdAt: "desc" },
+    });
+    return rows.map(toRecord);
   },
 
   async updateTokens(sid, patch): Promise<SessionRecord | null> {
-    await connectToDatabase();
-    const doc = await SessionModel.findOneAndUpdate(
-      { sid, revokedAt: { $exists: false } },
-      { $set: patch },
-      { new: true },
-    )
-      .lean<SessionDocument>()
-      .exec();
-    return doc ? toRecord(doc) : null;
+    const existing = await prisma.session.findFirst({
+      where: { sid, revokedAt: null },
+    });
+    if (!existing) return null;
+
+    const updated = await prisma.session.update({
+      where: { id: existing.id },
+      data: {
+        cognitoAccessToken: patch.cognitoAccessToken,
+        cognitoIdToken: patch.cognitoIdToken,
+        ...(patch.cognitoRefreshTokenEnc !== undefined
+          ? { cognitoRefreshTokenEnc: patch.cognitoRefreshTokenEnc }
+          : {}),
+        cognitoExpiresAt: patch.cognitoExpiresAt,
+      },
+    });
+    return toRecord(updated);
   },
 
   async revokeBySid(sid: string): Promise<void> {
-    await connectToDatabase();
-    await SessionModel.updateOne(
-      { sid, revokedAt: { $exists: false } },
-      { $set: { revokedAt: new Date() } },
-    ).exec();
+    await prisma.session.updateMany({
+      where: { sid, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
   },
 
   async revokeAllByIdentityId(identityId: string): Promise<string[]> {
-    if (!Types.ObjectId.isValid(identityId)) return [];
-    await connectToDatabase();
-    const active = await SessionModel.find(
-      {
-        identityId: new Types.ObjectId(identityId),
-        revokedAt: { $exists: false },
-      },
-      { sid: 1 },
-    )
-      .lean<Array<{ sid: string }>>()
-      .exec();
-
-    const sids = active.map((s) => s.sid);
-    if (sids.length > 0) {
-      await SessionModel.updateMany(
-        {
-          identityId: new Types.ObjectId(identityId),
-          revokedAt: { $exists: false },
-        },
-        { $set: { revokedAt: new Date() } },
-      ).exec();
-    }
-    return sids;
+    return prisma.$transaction(async (tx) => {
+      const active = await tx.session.findMany({
+        where: { identityId, revokedAt: null },
+        select: { sid: true },
+      });
+      const sids = active.map((s) => s.sid);
+      if (sids.length > 0) {
+        await tx.session.updateMany({
+          where: { identityId, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+      }
+      return sids;
+    });
   },
 };

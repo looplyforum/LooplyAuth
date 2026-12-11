@@ -1,13 +1,17 @@
 services:
-  mongodb:
-    image: mongo:7.0
-    container_name: looply_auth_mongo_dev
+  postgres:
+    image: postgres:16-alpine
+    container_name: looply_auth_postgres_dev
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: looply_auth
     ports:
-      - "27017:27017"
+      - "5432:5432"
     volumes:
-      - mongo_auth_data:/data/db
+      - postgres_auth_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d looply_auth"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -40,11 +44,11 @@ services:
     environment:
       NODE_ENV: development
       PORT: "3005"
-      MONGODB_URI: mongodb://mongodb:27017/looply_auth
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/looply_auth
       REDIS_URL: redis://redis:6379
       COGNITO_ENDPOINT_URL: http://host.docker.internal:4566
     depends_on:
-      mongodb:
+      postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
@@ -52,5 +56,5 @@ services:
       - "host.docker.internal:host-gateway"
 
 volumes:
-  mongo_auth_data:
+  postgres_auth_data:
   redis_auth_data:

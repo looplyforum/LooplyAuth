@@ -1,20 +1,19 @@
 import "dotenv/config";
+import type { Prisma } from "@prisma/client";
 import { Client as PgClient } from "pg";
-import mongoose from "mongoose";
-import { connectToDatabase } from "../src/infra/db/mongo-client";
-import {
-  IdentityModel,
-  type IdentityStatus,
-  type LegacyRefs,
-} from "../src/data/models/identity.model";
-import {
-  UserAppAccessModel,
-  type UserAppAccessStatus,
-} from "../src/data/models/user-app-access.model";
+import type {
+  IdentityStatus,
+  LegacyRefs,
+  UserAppAccessStatus,
+} from "../src/data/types";
 import {
   cognitoAdapter,
   type CognitoListedUser,
 } from "../src/infra/cognito/cognito.adapter";
+import {
+  disconnectDatabase,
+  getPrismaClient,
+} from "../src/infra/db/postgres-client";
 
 interface LegacyUserRow {
   id: string;
@@ -127,17 +126,17 @@ async function run(): Promise<void> {
   const isDryRun = !isLive || process.argv.includes("--dry-run");
   const skipCognito = process.argv.includes("--skip-cognito");
 
-  const pgUrl = process.env.LEGACY_POSTGRES_URL || process.env.DATABASE_URL;
+  const pgUrl = process.env.LEGACY_POSTGRES_URL;
   if (!pgUrl) {
-    throw new Error("LEGACY_POSTGRES_URL (or DATABASE_URL) is required");
+    throw new Error("LEGACY_POSTGRES_URL is required");
   }
 
   console.log(
     `[migrate] Mode: ${isDryRun ? "DRY-RUN (no writes)" : "LIVE MIGRATION"}`,
   );
 
-  const pg = new PgClient({ connectionString: pgUrl });
-  await pg.connect();
+  const legacyPg = new PgClient({ connectionString: pgUrl });
+  await legacyPg.connect();
 
   let cognitoMap = new Map<string, CognitoListedUser>();
   if (!skipCognito) {
@@ -156,18 +155,18 @@ async function run(): Promise<void> {
   }
 
   const [usersRes, mentorsRes, adminsRes, employeesRes] = await Promise.all([
-    pg.query<LegacyUserRow>(
+    legacyPg.query<LegacyUserRow>(
       `SELECT id, email, name, phone, image, "passwordHash", role::text, "isVerified", "isBlocked", "isDeleted"
        FROM "User" WHERE "isDeleted" = false`,
     ),
-    pg.query<LegacyMentorRow>(
+    legacyPg.query<LegacyMentorRow>(
       `SELECT id, email, name, phone, image, "passwordHash", "isActive", "isDeleted"
        FROM "Mentor" WHERE "isDeleted" = false`,
     ),
-    pg.query<LegacyAdminRow>(
+    legacyPg.query<LegacyAdminRow>(
       `SELECT id, "adminId", email, name, password, "profilePic" FROM "Admin"`,
     ),
-    pg.query<LegacyEmployeeRow>(
+    legacyPg.query<LegacyEmployeeRow>(
       `SELECT id, "employeeId", email, name, password, "profilePic", "accessLevels"::text[] AS "accessLevels"
        FROM "Employee"`,
     ),
@@ -319,83 +318,97 @@ async function run(): Promise<void> {
       );
       count++;
     }
-    await pg.end();
+    await legacyPg.end();
     return;
   }
 
-  await connectToDatabase();
+  const prisma = getPrismaClient();
 
   const [userHasAuthCol, mentorHasAuthCol] = await Promise.all([
-    columnExists(pg, "User", "authUserId"),
-    columnExists(pg, "Mentor", "authUserId"),
+    columnExists(legacyPg, "User", "authUserId"),
+    columnExists(legacyPg, "Mentor", "authUserId"),
   ]);
 
   let upsertedIdentities = 0;
   let upsertedAccess = 0;
 
   for (const plan of merged.values()) {
-    const identityDoc = await IdentityModel.findOneAndUpdate(
-      { emailNormalized: plan.emailNormalized },
-      {
-        $set: {
-          email: plan.email,
-          emailNormalized: plan.emailNormalized,
-          displayName: plan.displayName,
-          ...(plan.phone ? { phone: plan.phone } : {}),
-          ...(plan.avatarUrl ? { avatarUrl: plan.avatarUrl } : {}),
-          status: plan.status,
-          ...(plan.cognitoSub ? { cognitoSub: plan.cognitoSub } : {}),
-          legacyRefs: plan.legacyRefs,
-          passwordMigrationPending: plan.passwordMigrationPending,
-          ...(plan.passwordMigrationPending && plan.legacyPasswordHash
-            ? { legacyPasswordHash: plan.legacyPasswordHash }
-            : {}),
-        },
-        $setOnInsert: {
-          tokenVersion: 1,
-        },
+    const identity = await prisma.identity.upsert({
+      where: { emailNormalized: plan.emailNormalized },
+      create: {
+        email: plan.email,
+        emailNormalized: plan.emailNormalized,
+        displayName: plan.displayName,
+        phone: plan.phone,
+        avatarUrl: plan.avatarUrl,
+        status: plan.status,
+        tokenVersion: 1,
+        ...(plan.cognitoSub ? { cognitoSub: plan.cognitoSub } : {}),
+        legacyRefs: plan.legacyRefs as Prisma.InputJsonValue,
+        passwordMigrationPending: plan.passwordMigrationPending,
+        ...(plan.passwordMigrationPending && plan.legacyPasswordHash
+          ? { legacyPasswordHash: plan.legacyPasswordHash }
+          : {}),
       },
-      { upsert: true, new: true },
-    ).exec();
+      update: {
+        email: plan.email,
+        displayName: plan.displayName,
+        ...(plan.phone ? { phone: plan.phone } : {}),
+        ...(plan.avatarUrl ? { avatarUrl: plan.avatarUrl } : {}),
+        status: plan.status,
+        ...(plan.cognitoSub ? { cognitoSub: plan.cognitoSub } : {}),
+        legacyRefs: plan.legacyRefs as Prisma.InputJsonValue,
+        passwordMigrationPending: plan.passwordMigrationPending,
+        ...(plan.passwordMigrationPending && plan.legacyPasswordHash
+          ? { legacyPasswordHash: plan.legacyPasswordHash }
+          : {}),
+      },
+    });
 
     upsertedIdentities++;
 
     for (const [appSlug, appPlan] of plan.apps.entries()) {
-      await UserAppAccessModel.findOneAndUpdate(
-        { identityId: identityDoc._id, appSlug },
-        {
-          $set: {
-            status: appPlan.status,
-            roles: Array.from(appPlan.roles),
-            customPermissions: Array.from(appPlan.customPermissions),
-            ...(appPlan.externalProfileId
-              ? { externalProfileId: appPlan.externalProfileId }
-              : {}),
-            grantedBy: "MIGRATION",
-          },
-          $setOnInsert: {
-            identityId: identityDoc._id,
+      await prisma.userAppAccess.upsert({
+        where: {
+          identityId_appSlug: {
+            identityId: identity.id,
             appSlug,
-            grantedAt: new Date(),
           },
         },
-        { upsert: true, new: true },
-      ).exec();
+        create: {
+          identityId: identity.id,
+          appSlug,
+          status: appPlan.status,
+          roles: Array.from(appPlan.roles),
+          customPermissions: Array.from(appPlan.customPermissions),
+          externalProfileId: appPlan.externalProfileId,
+          grantedBy: "MIGRATION",
+          grantedAt: new Date(),
+        },
+        update: {
+          status: appPlan.status,
+          roles: Array.from(appPlan.roles),
+          customPermissions: Array.from(appPlan.customPermissions),
+          ...(appPlan.externalProfileId
+            ? { externalProfileId: appPlan.externalProfileId }
+            : {}),
+          grantedBy: "MIGRATION",
+        },
+      });
       upsertedAccess++;
     }
 
-    const authUserId = identityDoc._id.toString();
     if (userHasAuthCol && plan.legacyRefs.forumUserId) {
-      await pg.query(`UPDATE "User" SET "authUserId" = $1 WHERE id = $2`, [
-        authUserId,
+      await legacyPg.query(`UPDATE "User" SET "authUserId" = $1 WHERE id = $2`, [
+        identity.id,
         plan.legacyRefs.forumUserId,
       ]);
     }
     if (mentorHasAuthCol && plan.legacyRefs.forumMentorId) {
-      await pg.query(`UPDATE "Mentor" SET "authUserId" = $1 WHERE id = $2`, [
-        authUserId,
-        plan.legacyRefs.forumMentorId,
-      ]);
+      await legacyPg.query(
+        `UPDATE "Mentor" SET "authUserId" = $1 WHERE id = $2`,
+        [identity.id, plan.legacyRefs.forumMentorId],
+      );
     }
   }
 
@@ -403,11 +416,12 @@ async function run(): Promise<void> {
     `[migrate] Completed live migration. Identities upserted: ${upsertedIdentities}, UserAppAccess rows upserted: ${upsertedAccess}.`,
   );
 
-  await pg.end();
-  await mongoose.disconnect();
+  await legacyPg.end();
+  await disconnectDatabase();
 }
 
-run().catch((err) => {
+run().catch(async (err) => {
   console.error("[migrate] Failed:", err);
+  await disconnectDatabase();
   process.exit(1);
 });

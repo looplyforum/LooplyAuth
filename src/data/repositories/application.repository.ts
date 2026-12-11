@@ -1,10 +1,6 @@
-import { connectToDatabase } from "@/infra/db/mongo-client";
-import {
-  ApplicationModel,
-  type ApplicationDocument,
-  type DefaultAccessPolicy,
-  type RoleDefinition,
-} from "@/data/models/application.model";
+import type { Application, Prisma } from "@prisma/client";
+import type { DefaultAccessPolicy, RoleDefinition } from "@/data/types";
+import { prisma } from "@/infra/db/postgres-client";
 
 export interface ApplicationRecord {
   id: string;
@@ -33,20 +29,24 @@ export interface CreateApplicationInput {
   roleDefinitions: RoleDefinition[];
 }
 
-function toRecord(doc: ApplicationDocument): ApplicationRecord {
+function isRecordNotFoundError(err: unknown): boolean {
+  return (err as { code?: string })?.code === "P2025";
+}
+
+function toRecord(row: Application): ApplicationRecord {
   return {
-    id: doc._id.toString(),
-    slug: doc.slug,
-    name: doc.name,
-    isActive: doc.isActive,
-    defaultAccessPolicy: doc.defaultAccessPolicy,
-    defaultRoles: doc.defaultRoles ?? [],
-    allowedRedirectOrigins: doc.allowedRedirectOrigins ?? [],
-    serviceClientId: doc.serviceClientId,
-    serviceSecretHash: doc.serviceSecretHash,
-    roleDefinitions: doc.roleDefinitions ?? [],
-    createdAt: doc.createdAt,
-    updatedAt: doc.updatedAt,
+    id: row.id,
+    slug: row.slug,
+    name: row.name,
+    isActive: row.isActive,
+    defaultAccessPolicy: row.defaultAccessPolicy as DefaultAccessPolicy,
+    defaultRoles: row.defaultRoles ?? [],
+    allowedRedirectOrigins: row.allowedRedirectOrigins ?? [],
+    serviceClientId: row.serviceClientId,
+    serviceSecretHash: row.serviceSecretHash,
+    roleDefinitions: (row.roleDefinitions as unknown as RoleDefinition[]) ?? [],
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
   };
 }
 
@@ -70,43 +70,66 @@ export interface ApplicationRepository {
 
 export const applicationRepository: ApplicationRepository = {
   async findBySlug(slug: string): Promise<ApplicationRecord | null> {
-    await connectToDatabase();
-    const doc = await ApplicationModel.findOne({
-      slug: slug.trim().toLowerCase(),
-    })
-      .lean<ApplicationDocument>()
-      .exec();
-    return doc ? toRecord(doc) : null;
+    const row = await prisma.application.findUnique({
+      where: { slug: slug.trim().toLowerCase() },
+    });
+    return row ? toRecord(row) : null;
   },
 
   async findAll(): Promise<ApplicationRecord[]> {
-    await connectToDatabase();
-    const docs = await ApplicationModel.find({})
-      .sort({ slug: 1 })
-      .lean<ApplicationDocument[]>()
-      .exec();
-    return docs.map(toRecord);
+    const rows = await prisma.application.findMany({
+      orderBy: { slug: "asc" },
+    });
+    return rows.map(toRecord);
   },
 
   async create(input: CreateApplicationInput): Promise<ApplicationRecord> {
-    await connectToDatabase();
-    const created = await ApplicationModel.create({
-      ...input,
-      slug: input.slug.trim().toLowerCase(),
-      isActive: input.isActive ?? true,
+    const row = await prisma.application.create({
+      data: {
+        slug: input.slug.trim().toLowerCase(),
+        name: input.name,
+        isActive: input.isActive ?? true,
+        defaultAccessPolicy: input.defaultAccessPolicy,
+        defaultRoles: input.defaultRoles,
+        allowedRedirectOrigins: input.allowedRedirectOrigins,
+        serviceClientId: input.serviceClientId,
+        serviceSecretHash: input.serviceSecretHash,
+        roleDefinitions: input.roleDefinitions as unknown as Prisma.InputJsonValue,
+      },
     });
-    return toRecord(created.toObject());
+    return toRecord(row);
   },
 
   async updateBySlug(slug, patch): Promise<ApplicationRecord | null> {
-    await connectToDatabase();
-    const doc = await ApplicationModel.findOneAndUpdate(
-      { slug: slug.trim().toLowerCase() },
-      { $set: patch },
-      { new: true },
-    )
-      .lean<ApplicationDocument>()
-      .exec();
-    return doc ? toRecord(doc) : null;
+    const data: Prisma.ApplicationUpdateInput = {};
+    if (patch.name !== undefined) data.name = patch.name;
+    if (patch.isActive !== undefined) data.isActive = patch.isActive;
+    if (patch.defaultAccessPolicy !== undefined) {
+      data.defaultAccessPolicy = patch.defaultAccessPolicy;
+    }
+    if (patch.defaultRoles !== undefined) {
+      data.defaultRoles = patch.defaultRoles;
+    }
+    if (patch.allowedRedirectOrigins !== undefined) {
+      data.allowedRedirectOrigins = patch.allowedRedirectOrigins;
+    }
+    if (patch.serviceSecretHash !== undefined) {
+      data.serviceSecretHash = patch.serviceSecretHash;
+    }
+    if (patch.roleDefinitions !== undefined) {
+      data.roleDefinitions =
+        patch.roleDefinitions as unknown as Prisma.InputJsonValue;
+    }
+
+    try {
+      const row = await prisma.application.update({
+        where: { slug: slug.trim().toLowerCase() },
+        data,
+      });
+      return toRecord(row);
+    } catch (err) {
+      if (isRecordNotFoundError(err)) return null;
+      throw err;
+    }
   },
 };

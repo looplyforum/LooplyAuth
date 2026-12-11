@@ -1,6 +1,6 @@
 # Looply Auth Service (`looply-auth-service`) — AWS Deployment & DevSecOps Strategy
 
-This document outlines a cost-efficient, multi-branch deployment strategy and local operational guide for **`looply-auth-service`** (Next.js N-Tier Identity, SSO & Authorization service fronting Amazon Cognito, MongoDB/DocumentDB, and Redis) on AWS, leveraging GitHub Actions for CI/CD and DevSecOps tools for shift-left security.
+This document outlines a cost-efficient, multi-branch deployment strategy and local operational guide for **`looply-auth-service`** (Next.js N-Tier Identity, SSO & Authorization service fronting Amazon Cognito, PostgreSQL via Prisma, and Redis) on AWS, leveraging GitHub Actions for CI/CD and DevSecOps tools for shift-left security.
 
 ---
 
@@ -24,9 +24,9 @@ To balance security, sub-5 ms `/api/v1/auth/verify` latency, and budget, infrast
 * **Dev/Staging**: Run on **ECS Fargate Spot** (up to 70% discount over On-Demand).
 * **Production**: Run **ECS Fargate (On-Demand)** across multiple Availability Zones for guaranteed availability on login, SSO, and JWKS endpoints.
 
-### Database (MongoDB / Amazon DocumentDB)
-* **Dev/Staging**: Run a lightweight MongoDB container inside ECS (or a single-instance `db.t3.medium` / `db.t4g.medium` DocumentDB cluster) to minimize cost while keeping schema and index parity.
-* **Production**: **Amazon DocumentDB** (Multi-AZ cluster with TLS enabled via `DOCDB_TLS_CA_FILE`, `retryWrites=false`, and programmatic index management via `pnpm db:sync-indexes`).
+### Database (PostgreSQL)
+* **Dev/Staging**: **Amazon RDS `db.t3.micro`** / `db.t4g.micro` (Single-AZ) to minimize cost while keeping full PostgreSQL and Prisma migration parity.
+* **Production**: **Amazon RDS Aurora Serverless v2** or a Multi-AZ PostgreSQL instance (`db.t4g.medium` / `db.m6g`) with TLS enabled (`DATABASE_SSL=true` / `RDS_TLS_CA_FILE`).
 
 ### Caching & Instant Revocation (Redis)
 * **Dev/Staging**: Run a Redis 7 container alongside the service in ECS to save cost.
@@ -34,7 +34,7 @@ To balance security, sub-5 ms `/api/v1/auth/verify` latency, and budget, infrast
 
 ### Identity, Keys & Secrets
 * **Amazon Cognito User Pool**: Single identity provider behind `src/infra/cognito/cognito.adapter.ts` (replaced locally by **Floci** via `COGNITO_ENDPOINT_URL`).
-* **AWS Secrets Manager & KMS**: Stores the RS256/EdDSA Looply JWT signing keys (`LOOPLY_JWT_PRIVATE_KEY` / `LOOPLY_JWT_KEYS_JSON`), the AES-256-GCM refresh-token encryption key (`TOKEN_ENCRYPTION_KEY`), `SERVICE_SECRET_PEPPER`, and DocumentDB credentials—injected into ECS tasks at runtime.
+* **AWS Secrets Manager & KMS**: Stores the RS256/EdDSA Looply JWT signing keys (`LOOPLY_JWT_PRIVATE_KEY` / `LOOPLY_JWT_KEYS_JSON`), the AES-256-GCM refresh-token encryption key (`TOKEN_ENCRYPTION_KEY`), `SERVICE_SECRET_PEPPER`, and RDS credentials—injected into ECS tasks at runtime.
 
 ### Container Registry
 * **Amazon ECR**: Stores `looply-auth-service` Docker images with lifecycle policies configured to expire untagged/old images (e.g., retain last 30) to control storage cost.
@@ -51,7 +51,7 @@ To balance security, sub-5 ms `/api/v1/auth/verify` latency, and budget, infrast
 **Absolutely.** Because `looply-auth-service` is the central gateway for Cognito, user sessions, and JWT signing, integrating security early ("Shift-Left") is critical:
 
 1. **Code Analysis (SAST)**: **GitHub CodeQL** or **SonarCloud** to scan TypeScript/Next.js routes, redirect validation (`redirect.policy.ts`), and crypto code before merge.
-2. **Dependency Scanning (SCA)**: **Dependabot** to automatically detect and PR fixes for vulnerable packages (`jose`, `mongoose`, `next`, `@aws-sdk/*`).
+2. **Dependency Scanning (SCA)**: **Dependabot** to automatically detect and PR fixes for vulnerable packages (`jose`, `@prisma/client`, `next`, `@aws-sdk/*`).
 3. **Secret Scanning**: **GitHub Secret Scanning** or **TruffleHog** to block accidental commits of `.env`, JWT private keys, `TOKEN_ENCRYPTION_KEY`, or Cognito/app secrets.
 4. **Container Scanning**: **Trivy** to scan the built `looply-auth-service` Docker image for OS and dependency CVEs before pushing to Amazon ECR.
 
@@ -62,7 +62,7 @@ To balance security, sub-5 ms `/api/v1/auth/verify` latency, and budget, infrast
 ### Phase 1: Continuous Integration (Runs on PRs)
 1. **Checkout Code**: Pull the branch.
 2. **Setup Node & pnpm**: Install dependencies with `pnpm install --frozen-lockfile`.
-3. **Lint & Typecheck**: Run `pnpm lint` and `pnpm check-types` (`next typegen && tsc --noEmit`).
+3. **Lint & Typecheck**: Run `pnpm lint` and `pnpm check-types` (`prisma generate && next typegen && tsc --noEmit`).
 4. **Unit & Policy Tests**: Run `pnpm test` (`vitest run`) covering redirect allowlists, RBAC/access policies, AES-256-GCM token cipher, RS256/JWKS signing, lazy migration, and revocation flows.
 5. **Code Security Scan**: Run GitHub CodeQL / SonarCloud and Secret Scanning.
 
@@ -71,7 +71,7 @@ To balance security, sub-5 ms `/api/v1/auth/verify` latency, and budget, infrast
 2. **Build Docker Image**: Build the standalone image from `Dockerfile`.
 3. **Container Security Scan**: Run **Trivy** on the built image; fail the pipeline if `CRITICAL` vulnerabilities are found.
 4. **Push to ECR**: Tag with Git SHA and environment tag, then push to Amazon ECR.
-5. **Index Sync & App Seed**: Run a one-off ECS task executing `pnpm db:sync-indexes` inside the VPC to sync DocumentDB indexes and seed/update registered applications (`forum`, `marketplace`, `admin`).
+5. **Database Migration & App Seed**: Run a one-off ECS task inside the VPC executing `pnpm db:migrate:deploy` and `pnpm db:seed` to apply Prisma SQL migrations and seed/update registered applications (`forum`, `marketplace`, `admin`).
 6. **Deploy to ECS**: Register the updated ECS Task Definition (referencing Secrets Manager keys) and roll out with `aws ecs update-service --force-new-deployment`.
 
 ---
@@ -99,9 +99,9 @@ flowchart TD
     end
 
     subgraph Phase 3: AWS Deployment
-        ECR -->|Run Index Sync| Sync[ECS Task: db:sync-indexes]
-        Sync -->|Update Service| ECS[Deploy to ECS Fargate <br/> Spot / On-Demand]
-        ECS --> Backends[(DocumentDB + ElastiCache + Cognito + KMS)]
+        ECR -->|DB Migration & Seed| Prisma[ECS Task: prisma migrate deploy + seed]
+        Prisma -->|Update Service| ECS[Deploy to ECS Fargate <br/> Spot / On-Demand]
+        ECS --> Backends[(RDS PostgreSQL + ElastiCache + Cognito + KMS)]
         ECS --> WAF[AWS WAF + ALB]
         WAF --> Route53[Route 53 DNS + ACM]
     end
@@ -113,7 +113,7 @@ flowchart TD
     classDef github fill:#2b3137,stroke:#fafbfc,stroke-width:2px,color:white;
     classDef security fill:#e34c26,stroke:#fff,stroke-width:2px,color:white;
 
-    class ECR,Sync,ECS,Backends,WAF,Route53 aws;
+    class ECR,Prisma,ECS,Backends,WAF,Route53 aws;
     class GH,CI,CD,Merge github;
     class SAST,SCA,Trivy security;
 ```
@@ -126,12 +126,13 @@ flowchart TD
 # 1. Configure environment (point COGNITO_ENDPOINT_URL to Floci if running locally)
 cp .env.example .env
 
-# 2. Start local MongoDB & Redis
-docker compose up -d mongodb redis
+# 2. Start local PostgreSQL & Redis
+docker compose up -d postgres redis
 
-# 3. Install dependencies, sync indexes/seed apps, and start dev server (:3005)
+# 3. Install dependencies, apply schema, seed apps, and start dev server (:3005)
 pnpm install
-pnpm db:sync-indexes
+pnpm db:migrate:deploy
+pnpm db:seed
 pnpm dev
 
 # 4. Run verification checks

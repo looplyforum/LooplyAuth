@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { adminService } from "@/core/services/admin.service";
-import type { IdentityStatus } from "@/data/models/identity.model";
+import type { IdentityStatus } from "@/data/types";
 import { authenticateAdminRequest } from "@/lib/http/admin-auth";
 import { getClientIp, handleApi, parseJsonBody } from "@/lib/http/api-handler";
 

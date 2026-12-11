@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { pingDatabase } from "@/infra/db/mongo-client";
+import { pingDatabase } from "@/infra/db/postgres-client";
 import { redisCache } from "@/infra/cache/redis-client";
 
 export async function GET() {
@@ -14,7 +14,7 @@ export async function GET() {
       status: healthy ? "ok" : "degraded",
       service: "looply-auth-service",
       checks: {
-        mongodb: dbOk ? "up" : "down",
+        postgres: dbOk ? "up" : "down",
         redis: redisOk ? "up" : "down",
       },
       timestamp: new Date().toISOString(),

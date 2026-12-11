@@ -1,0 +1,143 @@
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x", "debian-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum IdentityStatus {
+  ACTIVE
+  BLOCKED
+  SUSPENDED
+  PENDING_VERIFICATION
+}
+
+enum DefaultAccessPolicy {
+  SELF_SIGNUP
+  INVITE_ONLY
+}
+
+enum UserAppAccessStatus {
+  ALLOWED
+  REVOKED
+  PENDING_APPROVAL
+}
+
+enum AuthAuditAction {
+  LOGIN_SUCCESS
+  LOGIN_FAILED
+  REGISTER
+  APP_ACCESS_GRANTED
+  APP_ACCESS_REVOKED
+  ROLES_UPDATED
+  USER_BLOCKED
+  USER_UNBLOCKED
+  SESSIONS_REVOKED
+}
+
+model Identity {
+  id                       String         @id @default(cuid())
+  cognitoSub               String?        @unique
+  email                    String
+  emailNormalized          String         @unique
+  displayName              String
+  phone                    String?
+  avatarUrl                String?
+  status                   IdentityStatus @default(PENDING_VERIFICATION)
+  tokenVersion             Int            @default(1)
+  legacyRefs               Json?
+  passwordMigrationPending Boolean        @default(false)
+  legacyPasswordHash       String?
+  lastLoginAt              DateTime?
+  createdAt                DateTime       @default(now())
+  updatedAt                DateTime       @updatedAt
+
+  appAccesses      UserAppAccess[]
+  sessions         Session[]
+  actorAuditLogs   AuthAuditLog[]  @relation("AuditActor")
+  targetAuditLogs  AuthAuditLog[]  @relation("AuditTarget")
+
+  @@index([status])
+  @@map("identities")
+}
+
+model Application {
+  id                     String              @id @default(cuid())
+  slug                   String              @unique
+  name                   String
+  isActive               Boolean             @default(true)
+  defaultAccessPolicy    DefaultAccessPolicy @default(SELF_SIGNUP)
+  defaultRoles           String[]            @default([])
+  allowedRedirectOrigins String[]            @default([])
+  serviceClientId        String              @unique
+  serviceSecretHash      String
+  roleDefinitions        Json                @default("[]")
+  createdAt              DateTime            @default(now())
+  updatedAt              DateTime            @updatedAt
+
+  @@map("applications")
+}
+
+model UserAppAccess {
+  id                String              @id @default(cuid())
+  identityId        String
+  appSlug           String
+  status            UserAppAccessStatus @default(ALLOWED)
+  roles             String[]            @default([])
+  customPermissions String[]            @default([])
+  externalProfileId String?
+  grantedBy         String?
+  grantedAt         DateTime            @default(now())
+  revokedAt         DateTime?
+  expiresAt         DateTime?
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+
+  identity Identity @relation(fields: [identityId], references: [id], onDelete: Cascade)
+
+  @@unique([identityId, appSlug])
+  @@index([appSlug, status])
+  @@map("user_app_access")
+}
+
+model Session {
+  id                     String    @id @default(cuid())
+  sid                    String    @unique
+  identityId             String
+  cognitoAccessToken     String
+  cognitoIdToken         String
+  cognitoRefreshTokenEnc String
+  cognitoExpiresAt       DateTime
+  userAgent              String?
+  ip                     String?
+  revokedAt              DateTime?
+  expiresAt              DateTime
+  createdAt              DateTime  @default(now())
+
+  identity Identity @relation(fields: [identityId], references: [id], onDelete: Cascade)
+
+  @@index([identityId, revokedAt])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+model AuthAuditLog {
+  id               String          @id @default(cuid())
+  actorIdentityId  String?
+  targetIdentityId String?
+  appSlug          String?
+  action           AuthAuditAction
+  ip               String?
+  metadata         Json?
+  createdAt        DateTime        @default(now())
+
+  actorIdentity  Identity? @relation("AuditActor", fields: [actorIdentityId], references: [id], onDelete: SetNull)
+  targetIdentity Identity? @relation("AuditTarget", fields: [targetIdentityId], references: [id], onDelete: SetNull)
+
+  @@index([targetIdentityId, createdAt(sort: Desc)])
+  @@index([actorIdentityId, createdAt(sort: Desc)])
+  @@index([createdAt(sort: Desc)])
+  @@map("auth_audit_logs")
+}

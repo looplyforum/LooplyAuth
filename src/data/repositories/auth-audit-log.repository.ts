@@ -1,10 +1,6 @@
-import { Types } from "mongoose";
-import { connectToDatabase } from "@/infra/db/mongo-client";
-import {
-  AuthAuditLogModel,
-  type AuthAuditAction,
-  type AuthAuditLogDocument,
-} from "@/data/models/auth-audit-log.model";
+import type { AuthAuditLog, Prisma } from "@prisma/client";
+import type { AuthAuditAction } from "@/data/types";
+import { prisma } from "@/infra/db/postgres-client";
 
 export interface AuthAuditLogRecord {
   id: string;
@@ -35,16 +31,16 @@ export interface ListAuditLogsQuery {
   limit: number;
 }
 
-function toRecord(doc: AuthAuditLogDocument): AuthAuditLogRecord {
+function toRecord(row: AuthAuditLog): AuthAuditLogRecord {
   return {
-    id: doc._id.toString(),
-    actorIdentityId: doc.actorIdentityId?.toString(),
-    targetIdentityId: doc.targetIdentityId?.toString(),
-    appSlug: doc.appSlug,
-    action: doc.action,
-    ip: doc.ip,
-    metadata: doc.metadata,
-    createdAt: doc.createdAt,
+    id: row.id,
+    actorIdentityId: row.actorIdentityId ?? undefined,
+    targetIdentityId: row.targetIdentityId ?? undefined,
+    appSlug: row.appSlug ?? undefined,
+    action: row.action as AuthAuditAction,
+    ip: row.ip ?? undefined,
+    metadata: (row.metadata as Record<string, unknown> | null) ?? undefined,
+    createdAt: row.createdAt,
   };
 }
 
@@ -57,59 +53,41 @@ export interface AuthAuditLogRepository {
 
 export const authAuditLogRepository: AuthAuditLogRepository = {
   async create(input: CreateAuditLogInput): Promise<AuthAuditLogRecord> {
-    await connectToDatabase();
-    const doc = await AuthAuditLogModel.create({
-      ...(input.actorIdentityId && Types.ObjectId.isValid(input.actorIdentityId)
-        ? { actorIdentityId: new Types.ObjectId(input.actorIdentityId) }
-        : {}),
-      ...(input.targetIdentityId &&
-      Types.ObjectId.isValid(input.targetIdentityId)
-        ? { targetIdentityId: new Types.ObjectId(input.targetIdentityId) }
-        : {}),
-      appSlug: input.appSlug,
-      action: input.action,
-      ip: input.ip,
-      metadata: input.metadata,
-      createdAt: new Date(),
+    const row = await prisma.authAuditLog.create({
+      data: {
+        actorIdentityId: input.actorIdentityId,
+        targetIdentityId: input.targetIdentityId,
+        appSlug: input.appSlug,
+        action: input.action,
+        ip: input.ip,
+        metadata: input.metadata as Prisma.InputJsonValue | undefined,
+      },
     });
-    return toRecord(doc.toObject());
+    return toRecord(row);
   },
 
   async list(
     query: ListAuditLogsQuery,
   ): Promise<{ items: AuthAuditLogRecord[]; total: number }> {
-    await connectToDatabase();
-    const filter: Record<string, unknown> = {};
-
-    if (
-      query.targetIdentityId &&
-      Types.ObjectId.isValid(query.targetIdentityId)
-    ) {
-      filter.targetIdentityId = new Types.ObjectId(query.targetIdentityId);
-    }
-    if (query.actorIdentityId && Types.ObjectId.isValid(query.actorIdentityId)) {
-      filter.actorIdentityId = new Types.ObjectId(query.actorIdentityId);
-    }
-    if (query.appSlug) {
-      filter.appSlug = query.appSlug.trim().toLowerCase();
-    }
-    if (query.action) {
-      filter.action = query.action;
-    }
+    const where: Prisma.AuthAuditLogWhereInput = {};
+    if (query.targetIdentityId) where.targetIdentityId = query.targetIdentityId;
+    if (query.actorIdentityId) where.actorIdentityId = query.actorIdentityId;
+    if (query.appSlug) where.appSlug = query.appSlug.trim().toLowerCase();
+    if (query.action) where.action = query.action;
 
     const skip = Math.max(0, (query.page - 1) * query.limit);
-    const [docs, total] = await Promise.all([
-      AuthAuditLogModel.find(filter)
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(query.limit)
-        .lean<AuthAuditLogDocument[]>()
-        .exec(),
-      AuthAuditLogModel.countDocuments(filter).exec(),
+    const [rows, total] = await Promise.all([
+      prisma.authAuditLog.findMany({
+        where,
+        orderBy: { createdAt: "desc" },
+        skip,
+        take: query.limit,
+      }),
+      prisma.authAuditLog.count({ where }),
     ]);
 
     return {
-      items: docs.map(toRecord),
+      items: rows.map(toRecord),
       total,
     };
   },

@@ -11,12 +11,12 @@ import {
   type SessionService,
 } from "@/core/services/session.service";
 import type {
+  AuthAuditAction,
   DefaultAccessPolicy,
+  IdentityStatus,
   RoleDefinition,
-} from "@/data/models/application.model";
-import type { AuthAuditAction } from "@/data/models/auth-audit-log.model";
-import type { IdentityStatus } from "@/data/models/identity.model";
-import type { UserAppAccessStatus } from "@/data/models/user-app-access.model";
+  UserAppAccessStatus,
+} from "@/data/types";
 import {
   applicationRepository,
   type ApplicationRecord,
